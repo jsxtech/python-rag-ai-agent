@@ -3,12 +3,16 @@
 import json
 import logging
 import os
+import subprocess
 import warnings
 from pathlib import Path
 
 # Suppress langchain-community sunset warning — loaders don't have standalone packages yet
 warnings.filterwarnings("ignore", message=".*langchain-community.*is being sunset.*")
 
+from bs4 import BeautifulSoup
+from docx import Document as WordDocument
+from docx.table import Table
 from dotenv import load_dotenv
 from langchain_chroma import Chroma
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain
@@ -17,9 +21,6 @@ from langchain_community.document_loaders import (
     CSVLoader,
     PyPDFLoader,
     TextLoader,
-    UnstructuredHTMLLoader,
-    UnstructuredMarkdownLoader,
-    UnstructuredWordDocumentLoader,
 )
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
@@ -97,6 +98,9 @@ class RAGAgent:
         if not path.exists():
             raise FileNotFoundError(f"File not found: {file_path}")
 
+        if not path.is_file():
+            raise ValueError(f"Expected a regular file: {file_path}")
+
         max_size = MAX_FILE_SIZE_MB * 1024 * 1024
         file_size = path.stat().st_size
         if file_size > max_size:
@@ -107,24 +111,46 @@ class RAGAgent:
         loaders = {
             ".pdf": lambda: PyPDFLoader(file_path),
             ".txt": lambda: TextLoader(file_path, encoding="utf-8"),
-            ".docx": lambda: UnstructuredWordDocumentLoader(file_path),
-            ".doc": lambda: UnstructuredWordDocumentLoader(file_path),
             ".csv": lambda: CSVLoader(file_path, encoding="utf-8"),
-            ".md": lambda: UnstructuredMarkdownLoader(file_path),
-            ".markdown": lambda: UnstructuredMarkdownLoader(file_path),
-            ".html": lambda: UnstructuredHTMLLoader(file_path),
-            ".htm": lambda: UnstructuredHTMLLoader(file_path),
         }
+
+        if suffix in loaders:
+            return loaders[suffix]().load()
 
         if suffix == ".json":
             return self._load_json(file_path)
 
-        loader_factory = loaders.get(suffix)
-        if loader_factory is None:
+        if suffix in {".md", ".markdown"}:
+            # Keep headings, links and code blocks intact for retrieval.
+            content = path.read_text(encoding="utf-8")
+        elif suffix in {".html", ".htm"}:
+            soup = BeautifulSoup(path.read_bytes(), "html.parser")
+            content = soup.get_text(" ", strip=True)
+        elif suffix == ".docx":
+            lines = []
+            for block in WordDocument(path).iter_inner_content():
+                if isinstance(block, Table):
+                    lines.extend("\t".join(cell.text for cell in row.cells) for row in block.rows)
+                else:
+                    lines.append(block.text)
+            content = "\n".join(lines)
+        elif suffix == ".doc":
+            try:
+                content = subprocess.run(
+                    ["antiword", "-m", "UTF-8.txt", str(path.resolve())],
+                    capture_output=True,
+                    check=True,
+                    encoding="utf-8",
+                    timeout=60,
+                ).stdout
+            except FileNotFoundError as exc:
+                raise RuntimeError("Install antiword or convert the .doc file to .docx") from exc
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                raise ValueError(f"Could not extract Word document: {file_path}") from exc
+        else:
             raise ValueError(f"Unsupported file type: {suffix}")
 
-        logger.debug("Loading %s file: %s", suffix, file_path)
-        return loader_factory().load()
+        return [Document(page_content=content, metadata={"source": str(path)})]
 
     def _load_json(self, file_path: str) -> list[Document]:
         """Load and flatten a JSON file into a Document."""
@@ -170,18 +196,19 @@ class RAGAgent:
         if not Path(self.persist_directory).exists():
             raise FileNotFoundError(f"No existing database at {self.persist_directory}")
 
-        self.vectorstore = Chroma(
+        store = Chroma(
             persist_directory=self.persist_directory,
             embedding_function=self.embeddings,
         )
 
         # Verify the vectorstore has documents using the public get() API
-        result = self.vectorstore.get(limit=1)
+        result = store.get(limit=1)
         if not result.get("ids"):
             raise ValueError(
                 f"Vectorstore at {self.persist_directory} exists but contains no documents"
             )
 
+        self.vectorstore = store
         logger.info("Loaded existing vectorstore from %s", self.persist_directory)
         self._setup_retrieval_chain()
 

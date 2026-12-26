@@ -129,6 +129,41 @@ class TestRAGAgentInit:
 
 
 class TestLoadDocuments:
+    @pytest.mark.parametrize("suffix", ["md", "markdown", "html", "htm"])
+    def test_markup(self, agent, tmp_path, suffix):
+        path = tmp_path / f"sample.{suffix}"
+        html = suffix.startswith("h")
+        text = "<p>Hello</p><script>hidden</script>" if html else "# Hello"
+        path.write_text(text, encoding="utf-8")
+        (doc,) = agent.load_documents(str(path))
+        assert doc.page_content == ("Hello" if html else text)
+        assert doc.metadata["source"] == str(path)
+
+    def test_docx(self, agent, tmp_path):
+        from docx import Document
+
+        path = tmp_path / "sample.docx"
+        word = Document()
+        word.add_paragraph("Before")
+        word.add_table(rows=1, cols=1).cell(0, 0).text = "Inside"
+        word.add_paragraph("After")
+        word.save(path)
+        (doc,) = agent.load_documents(str(path))
+        assert doc.page_content.splitlines() == ["Before", "Inside", "After"]
+
+    def test_legacy_word_missing_tool(self, agent, tmp_path):
+        path = tmp_path / "legacy.doc"
+        path.touch()
+        with (
+            patch("rag_agent.subprocess.run", side_effect=FileNotFoundError),
+            pytest.raises(RuntimeError, match="antiword"),
+        ):
+            agent.load_documents(str(path))
+
+    def test_directory(self, agent, tmp_path):
+        with pytest.raises(ValueError, match="regular file"):
+            agent.load_documents(str(tmp_path))
+
     def test_file_not_found(self, agent):
         with pytest.raises(FileNotFoundError, match="File not found"):
             agent.load_documents("/nonexistent/file.txt")
@@ -314,8 +349,10 @@ class TestLoadExisting:
         mock_chroma_cls.return_value = mock_vectorstore
 
         agent.persist_directory = str(tmp_path)
+        original = agent.vectorstore = MagicMock()
         with pytest.raises(ValueError, match="contains no documents"):
             agent.load_existing()
+        assert agent.vectorstore is original
 
     @patch("rag_agent.Chroma")
     def test_load_existing_success(self, mock_chroma_cls, agent, tmp_path):

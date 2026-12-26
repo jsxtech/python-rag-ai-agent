@@ -82,10 +82,8 @@ Tests are fully mocked and do not require an OpenAI API key.
 
 ## Notes
 
-- Legacy `.doc` (binary Word) files are loaded via `unstructured`, which relies on
-  a system binary (`libreoffice` or `antiword`) that is **not** installed by pip.
-  If `.doc` ingestion fails, install one of those tools or convert the file to
-  `.docx` first. Modern `.docx` files work out of the box.
+- Legacy `.doc` files require the system package `antiword`. If you use LibreOffice,
+  save the file as `.docx` first. Modern `.docx` files work out of the box.
 
 ## Security
 
